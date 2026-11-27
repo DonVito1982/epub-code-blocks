@@ -1,31 +1,28 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Normaliza los fragmentos de codigo del EPUB de referencia.
+# Rebuilds the code blocks of the reference EPUB.
 #
-# Uso:
+# Usage:
 #   bundle exec ruby tools/normalize_code.rb [--no-inline]
 #
-# --no-inline conserva el codigo inline como estaba (solo normaliza bloques).
+# --no-inline keeps inline code as-is (only code blocks are normalized).
 #
-# Genera:
-#   build/  copia de trabajo del EPUB descomprimido
-#   dist/   EPUB reempaquetado con el codigo resaltado
-#
-# El script siempre parte de unzipped/, asi que es idempotente.
+# Reads the EPUB from reference/, extracts it into unzipped/, rebuilds it in
+# build/ and writes the result to dist/ with the same file name.
+# The original EPUB is never modified.
 
 require "fileutils"
 require "nokogiri"
 require "rouge"
 
 ROOT = File.expand_path("..", __dir__)
+REFERENCE_DIR = File.join(ROOT, "reference")
 SOURCE_DIR = File.join(ROOT, "unzipped")
 BUILD_DIR = File.join(ROOT, "build")
 DIST_DIR = File.join(ROOT, "dist")
-EPUB_PATH = File.join(DIST_DIR, "Practical Lua Programming - Brynna Kevar (code).epub")
 
 CODE_CSS = "css/code.css"
-CODE_CSS_ITEM_ID = "p149"
 NBSP = "\u00A0"
 INLINE_CODE = !ARGV.include?("--no-inline")
 
@@ -78,20 +75,38 @@ BASE_CSS = <<~CSS
 CSS
 
 def main
+  source_epub = reference_epub
+  extract_epub(source_epub)
   reset_build
   styles = load_styles
   stats = transform_xhtml(styles)
   write_css
   update_opf
-  package
-  report(stats)
+  output = package(source_epub)
+  report(stats, source_epub, output)
+end
+
+def reference_epub
+  epubs = Dir.glob(File.join(REFERENCE_DIR, "*.epub")).sort
+  abort "No EPUB found in #{REFERENCE_DIR}. Put the original book there." if epubs.empty?
+  abort "More than one EPUB found in #{REFERENCE_DIR}. Keep only one." if epubs.size > 1
+
+  epubs.first
+end
+
+def extract_epub(epub)
+  FileUtils.rm_rf(SOURCE_DIR)
+  FileUtils.mkdir_p(SOURCE_DIR)
+  system("unzip", "-q", epub, "-d", SOURCE_DIR, exception: true)
+  return if File.exist?(File.join(SOURCE_DIR, "OEBPS/opf.opf"))
+
+  abort "The EPUB does not have the expected layout (missing OEBPS/opf.opf)."
 end
 
 def reset_build
   FileUtils.rm_rf(BUILD_DIR)
   FileUtils.mkdir_p(BUILD_DIR)
   FileUtils.cp_r(File.join(SOURCE_DIR, "."), BUILD_DIR)
-  FileUtils.mkdir_p(DIST_DIR)
 end
 
 def load_styles
@@ -212,7 +227,7 @@ def replace_block(block, lines, language, doc)
   append_highlighted(code, lines, language, doc)
   pre.add_child(code)
 
-  raise "texto alterado en el bloque #{block['id'].inspect}" unless pre.text == lines.join("\n")
+  raise "text changed in block #{block['id'].inspect}" unless pre.text == lines.join("\n")
 
   block.replace(pre)
 end
@@ -287,9 +302,16 @@ def add_manifest_item(manifest, doc)
   item = Nokogiri::XML::Node.new("item", doc)
   item.namespace = manifest.namespace
   item["href"] = CODE_CSS
-  item["id"] = CODE_CSS_ITEM_ID
+  item["id"] = free_manifest_id(items)
   item["media-type"] = "text/css"
   manifest.add_child(item)
+end
+
+def free_manifest_id(items)
+  used = items.map { |item| item["id"] }.compact
+  number = used.length
+  number += 1 while used.include?("p#{number}")
+  "p#{number}"
 end
 
 def touch_modified(doc)
@@ -307,20 +329,23 @@ def save_xml(doc, path)
   File.write(path, doc.to_xml(save_with: options))
 end
 
-def package
-  FileUtils.rm_f(EPUB_PATH)
+def package(source_epub)
+  FileUtils.mkdir_p(DIST_DIR)
+  output = File.join(DIST_DIR, File.basename(source_epub))
+  FileUtils.rm_f(output)
   Dir.chdir(BUILD_DIR) do
-    system("zip", "-q", "-X0", EPUB_PATH, "mimetype", exception: true)
-    system("zip", "-q", "-Xr9D", EPUB_PATH, "META-INF", "OEBPS", exception: true)
+    system("zip", "-q", "-X0", output, "mimetype", exception: true)
+    system("zip", "-q", "-Xr9D", output, "META-INF", "OEBPS", exception: true)
   end
+  output
 end
 
-def report(stats)
-  puts "Archivos XHTML procesados: #{stats[:files]}"
-  puts "Bloques de codigo:         #{stats[:blocks]} (#{stats[:lines]} lineas)"
-  puts "Fragmentos inline:         #{stats[:inline]}"
-  puts "CSS:                       OEBPS/#{CODE_CSS}"
-  puts "EPUB:                      #{EPUB_PATH}"
+def report(stats, source_epub, output)
+  puts "Input EPUB:      #{source_epub}"
+  puts "XHTML files:     #{stats[:files]}"
+  puts "Code blocks:     #{stats[:blocks]} (#{stats[:lines]} lines)"
+  puts "Inline snippets: #{stats[:inline]}"
+  puts "Output EPUB:     #{output}"
 end
 
 main if $PROGRAM_NAME == __FILE__
